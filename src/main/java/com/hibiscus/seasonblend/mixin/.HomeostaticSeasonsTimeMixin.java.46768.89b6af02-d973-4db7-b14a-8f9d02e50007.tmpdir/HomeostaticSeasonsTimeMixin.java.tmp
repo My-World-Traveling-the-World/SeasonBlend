@@ -1,0 +1,38 @@
+package com.hibiscus.seasonblend.mixin;
+
+import com.hibiscus.seasonblend.SeasonBlendConfig;
+import homeostaticseasons.config.ConfigHandler;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.Constant;
+import org.spongepowered.asm.mixin.injection.ModifyConstant;
+
+/**
+ * Moves the moment of the season change from midnight to a configurable daytime.
+ *
+ * <p>HomeostaticSeasons hardcodes {@code dayTime = dayTime + 6000} in
+ * {@code ConfigHandler$Common} before folding the time into the year, which places
+ * every season boundary at {@code dayTime % 24000 == 18000} (midnight). Replacing that
+ * offset with {@code 24000 - seasonChangeTimeOfDay} moves the boundary to the morning.
+ *
+ * <p>The target is a mod class (never remapped), hence {@code remap = false}; it is
+ * only on the compile classpath ({@code compileOnly}) so the mixin stays a soft
+ * dependency and is simply not applied when HomeostaticSeasons is absent.
+ */
+@Mixin(value = ConfigHandler.Common.class, remap = false)
+public abstract class HomeostaticSeasonsTimeMixin {
+
+    @ModifyConstant(method = "getSeasonFromDayTime", constant = @Constant(longValue = 6000L), remap = false)
+    private static long seasonblend$seasonFromDay(long original) {
+        return SeasonBlendConfig.seasonChangeOffset();
+    }
+
+    @ModifyConstant(method = "getTimeUntilNextSeason", constant = @Constant(longValue = 6000L), remap = false)
+    private static long seasonblend$timeUntilNext(long original) {
+        return SeasonBlendConfig.seasonChangeOffset();
+    }
+
+    @ModifyConstant(method = "getTimeUntilSeason", constant = @Constant(longValue = 6000L), remap = false)
+    private static long seasonblend$timeUntil(long original) {
+        return SeasonBlendConfig.seasonChangeOffset();
+    }
+}

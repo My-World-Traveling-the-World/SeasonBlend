@@ -1,0 +1,271 @@
+package com.hibiscus.seasonblend;
+
+import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.network.ClientPlayerEntity;
+import net.minecraft.client.render.RenderTickCounter;
+import net.minecraft.util.math.Vec3d;
+import org.slf4j.Logger;
+
+/**
+ * Drives the season-change cutscene: fade to black, fade into a detached camera,
+ * hold the shot, fade back out and restore the player's view.
+ *
+ * <p>Deliberately no {@code Screen} is opened: in singleplayer a screen pauses the
+ * integrated server, which would freeze the world and turn the shot into a still
+ * image. Everything is drawn on the HUD layer instead, and the world keeps running.
+ */
+public final class CinematicDirector {
+
+    private static final Logger LOGGER = SeasonBlendClient.LOGGER;
+
+    private enum Phase { IDLE, FADE_OUT, FADE_IN, MOVE, FADE_OUT2, RESTORE }
+
+    private static Phase phase = Phase.IDLE;
+    private static long phaseStartMs;
+    /** Start of the fade-in + move timeline; 0 outside that window. */
+    private static long timelineStartMs;
+
+    private static Vec3d baseEye = Vec3d.ZERO;
+    private static float baseYaw;
+
+    private static boolean cameraOwned;
+    private static boolean inputLocked;
+    private static boolean previousHudHidden;
+
+    private CinematicDirector() {
+    }
+
+    // ------------------------------------------------------------------ queries
+
+    public static boolean isActive() {
+        return phase != Phase.IDLE;
+    }
+
+    public static boolean isCameraOwned() {
+        return cameraOwned;
+    }
+
+    public static boolean isInputLocked() {
+        return inputLocked;
+    }
+
+    public static void registerOverlay() {
+        HudRenderCallback.EVENT.register(CinematicDirector::render);
+    }
+
+    // ------------------------------------------------------------------ control
+
+    /** Starts the cutscene. Does nothing when one is already running. */
+    public static void start(MinecraftClient client) {
+        if (phase != Phase.IDLE || client.player == null || client.world == null) {
+            return;
+        }
+        baseEye = client.player.getEyePos();
+        baseYaw = client.player.getYaw();
+
+        phase = Phase.FADE_OUT;
+        phaseStartMs = System.currentTimeMillis();
+        timelineStartMs = 0L;
+        cameraOwned = false;
+        inputLocked = true;
+        previousHudHidden = client.options.hudHidden;
+        client.options.hudHidden = true;
+        setInvulnerable(client, true);
+
+        LOGGER.info("[SeasonBlend] cinematic start eye={} yaw={}", baseEye, baseYaw);
+    }
+
+    public static void tick(MinecraftClient client) {
+        if (phase == Phase.IDLE) {
+            return;
+        }
+        // Any of these means the shot can no longer be held; bail out immediately.
+        if (client.player == null || client.world == null
+                || client.player.isDead() || client.currentScreen != null) {
+            abort(client, "invalid state");
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+        long elapsed = now - phaseStartMs;
+        switch (phase) {
+            case FADE_OUT -> {
+                if (elapsed >= SeasonBlendConfig.cinematicFadeOutMs) {
+                    phase = Phase.FADE_IN;
+                    phaseStartMs = now;
+                    timelineStartMs = now;
+                    cameraOwned = true;
+                    LOGGER.info("[SeasonBlend] cinematic fade-in (camera attached)");
+                }
+            }
+            case FADE_IN -> {
+                if (elapsed >= SeasonBlendConfig.cinematicFadeInMs) {
+                    phase = Phase.MOVE;
+                    phaseStartMs = now;
+                }
+            }
+            case MOVE -> {
+                if (elapsed >= SeasonBlendConfig.cinematicMoveMs) {
+                    phase = Phase.FADE_OUT2;
+                    phaseStartMs = now;
+                    LOGGER.info("[SeasonBlend] cinematic hold / fade-out");
+                }
+            }
+            case FADE_OUT2 -> {
+                if (elapsed >= SeasonBlendConfig.cinematicFadeOutMs) {
+                    phase = Phase.RESTORE;
+                    phaseStartMs = now;
+                    cameraOwned = false;
+                    LOGGER.info("[SeasonBlend] cinematic restore");
+                }
+            }
+            case RESTORE -> {
+                if (elapsed >= SeasonBlendConfig.cinematicRestoreMs) {
+                    finish(client);
+                }
+            }
+            default -> {
+            }
+        }
+    }
+
+    /** Aborts from an unexpected situation (death, screen, world change...). */
+    public static void abort(MinecraftClient client, String reason) {
+        if (phase == Phase.IDLE) {
+            return;
+        }
+        LOGGER.info("[SeasonBlend] cinematic aborted: {}", reason);
+        restore(client);
+    }
+
+    private static void finish(MinecraftClient client) {
+        LOGGER.info("[SeasonBlend] cinematic finished");
+        restore(client);
+    }
+
+    private static void restore(MinecraftClient client) {
+        phase = Phase.IDLE;
+        cameraOwned = false;
+        inputLocked = false;
+        timelineStartMs = 0L;
+        if (client.options != null) {
+            client.options.hudHidden = previousHudHidden;
+        }
+        setInvulnerable(client, false);
+    }
+
+    private static void setInvulnerable(MinecraftClient client, boolean on) {
+        ClientPlayerEntity player = client.player;
+        if (player == null) {
+            return;
+        }
+        player.setInvulnerable(on);
+        if (on && SeasonBlendConfig.cinematicInvulnerable) {
+            try {
+                // Best effort: only succeeds where the player may run /effect.
+                player.networkHandler.sendCommand("effect give @s minecraft:resistance 20 4 true");
+            } catch (Throwable t) {
+                LOGGER.warn("[SeasonBlend] could not grant invulnerability", t);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ camera
+
+    /** Eased 0..1 progress across fade-in + move; 0 before the camera attaches. */
+    private static float timelineProgress() {
+        if (phase == Phase.FADE_OUT || timelineStartMs == 0L) {
+            return 0.0f;
+        }
+        long total = SeasonBlendConfig.cinematicFadeInMs + SeasonBlendConfig.cinematicMoveMs;
+        if (total <= 0L) {
+            return 1.0f;
+        }
+        float t = (System.currentTimeMillis() - timelineStartMs) / (float) total;
+        t = Math.max(0.0f, Math.min(1.0f, t));
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    public static Vec3d cameraPos() {
+        double p = timelineProgress();
+        double yawRad = Math.toRadians(baseYaw);
+        double forwardX = -Math.sin(yawRad);
+        double forwardZ = Math.cos(yawRad);
+        double backX = -forwardX;
+        double backZ = -forwardZ;
+        double rightX = Math.cos(yawRad);
+        double rightZ = Math.sin(yawRad);
+
+        double dolly = SeasonBlendConfig.cinematicDolly * p;
+        double x = baseEye.x + backX * SeasonBlendConfig.cinematicCamBack
+                + rightX * SeasonBlendConfig.cinematicCamSide + forwardX * dolly;
+        double y = baseEye.y + SeasonBlendConfig.cinematicCamUp;
+        double z = baseEye.z + backZ * SeasonBlendConfig.cinematicCamBack
+                + rightZ * SeasonBlendConfig.cinematicCamSide + forwardZ * dolly;
+        return new Vec3d(x, y, z);
+    }
+
+    public static float cameraYaw() {
+        return baseYaw;
+    }
+
+    public static float cameraPitch() {
+        float p = timelineProgress();
+        return SeasonBlendConfig.cinematicPitchStart
+                + (SeasonBlendConfig.cinematicPitchEnd - SeasonBlendConfig.cinematicPitchStart) * p;
+    }
+
+    // ----------------------------------------------------------------- overlay
+
+    private static void render(DrawContext context, RenderTickCounter tickCounter) {
+        if (phase == Phase.IDLE) {
+            return;
+        }
+        MinecraftClient client = MinecraftClient.getInstance();
+        int width = client.getWindow().getScaledWidth();
+        int height = client.getWindow().getScaledHeight();
+
+        float fade = fadeAlpha();
+        if (fade > 0.001f) {
+            int argb = ((int) (fade * 255.0f) & 0xFF) << 24;
+            context.fill(0, 0, width, height, argb);
+        }
+
+        float bars = barProgress();
+        if (bars > 0.001f) {
+            int bar = (int) (height * (SeasonBlendConfig.cinematicLetterboxPercent / 100.0) * bars);
+            if (bar > 0) {
+                context.fill(0, 0, width, bar, 0xFF000000);
+                context.fill(0, height - bar, width, height, 0xFF000000);
+            }
+        }
+    }
+
+    private static float phaseElapsed01(long durationMs) {
+        if (durationMs <= 0L) {
+            return 1.0f;
+        }
+        return Math.min(1.0f, (System.currentTimeMillis() - phaseStartMs) / (float) durationMs);
+    }
+
+    private static float fadeAlpha() {
+        return switch (phase) {
+            case FADE_OUT -> phaseElapsed01(SeasonBlendConfig.cinematicFadeOutMs);
+            case FADE_IN -> 1.0f - phaseElapsed01(SeasonBlendConfig.cinematicFadeInMs);
+            case FADE_OUT2 -> phaseElapsed01(SeasonBlendConfig.cinematicFadeOutMs);
+            case RESTORE -> 1.0f - phaseElapsed01(SeasonBlendConfig.cinematicRestoreMs);
+            default -> 0.0f;
+        };
+    }
+
+    private static float barProgress() {
+        return switch (phase) {
+            case FADE_IN -> phaseElapsed01(SeasonBlendConfig.cinematicFadeInMs);
+            case MOVE, FADE_OUT2 -> 1.0f;
+            case RESTORE -> 1.0f - phaseElapsed01(SeasonBlendConfig.cinematicRestoreMs);
+            default -> 0.0f;
+        };
+    }
+}
